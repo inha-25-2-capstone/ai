@@ -40,16 +40,20 @@ ENV/
 *~
 
 # 모델 파일
-saved_models/*.pt
-saved_models/*.pth
+saved_models/
 *.pt
 *.pth
+*.bin
 
 # 데이터
-data/*.json
-data/*.csv
-data/*.parquet
+data/
 !data/.gitkeep
+
+# WandB
+wandb/
+
+# HuggingFace 임시
+hf_upload_temp/
 
 # 노트북 체크포인트
 .ipynb_checkpoints/
@@ -70,3 +74,6 @@ htmlcov/
 
 # Hugging Face 캐시
 .cache/
+
+# Windows crash dump
+*.stackdump

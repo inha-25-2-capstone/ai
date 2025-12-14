@@ -1,5 +1,5 @@
 """
-KoBERT 기반 뉴스 스탠스 분류 모델 학습 스크립트 (개선 버전 v2)
+KoBERT 기반 뉴스 스탠스 분류 모델 학습 스크립트 (개선 버전 v3)
 
 개선 사항:
 1. Class Weighted Loss
@@ -8,9 +8,21 @@ KoBERT 기반 뉴스 스탠스 분류 모델 학습 스크립트 (개선 버전 
 4. Weight Decay (L2 regularization)
 5. Dropout 증가 (0.3 → 0.4)
 6. Gradient Clipping
+7. wandb 통합 (실험 추적, 하이퍼파라미터 기록)
+8. 토크나이저 저장 (재현성)
+9. 클래스별 F1/Precision/Recall 추적
+10. Confusion Matrix 히트맵 (seaborn)
+11. 분류 보고서 테이블 (wandb Table)
 
 Usage:
-    python scripts/train_kobert_improved.py --data_dir data --output_dir models/kobert_stance
+    # 기본 실행
+    python scripts/train_kobert_improved.py --data_dir data/clear_dataset
+
+    # wandb 연동
+    python scripts/train_kobert_improved.py --data_dir data/clear_dataset --use_wandb --wandb_project kobert-stance
+
+    # Focal Loss 사용
+    python scripts/train_kobert_improved.py --data_dir data/clear_dataset --use_wandb --use_focal_loss
 """
 
 import argparse
@@ -20,6 +32,7 @@ from datetime import datetime
 import warnings
 warnings.filterwarnings('ignore')
 
+import wandb
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -29,8 +42,12 @@ from transformers import BertModel, AutoTokenizer
 
 import pandas as pd
 import numpy as np
-from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
+from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, f1_score, precision_score, recall_score
 from tqdm.auto import tqdm
+import matplotlib
+matplotlib.use('Agg')  # GUI 없이 사용
+import matplotlib.pyplot as plt
+import seaborn as sns
 
 # 랜덤 시드 고정
 SEED = 42
@@ -69,13 +86,13 @@ class EarlyStopping:
         elif val_loss > self.best_loss - self.min_delta:
             self.counter += 1
             if self.verbose:
-                print(f'⚠️  EarlyStopping counter: {self.counter}/{self.patience}')
+                print(f'[!] EarlyStopping counter: {self.counter}/{self.patience}')
                 print(f'   현재 Val Loss: {val_loss:.4f}, 최고 Val Loss: {self.best_loss:.4f}')
 
             if self.counter >= self.patience:
                 self.early_stop = True
                 if self.verbose:
-                    print(f'\n🛑 Early Stopping! {self.patience} epoch 동안 개선 없음')
+                    print(f'\n[STOP] Early Stopping! {self.patience} epoch 동안 개선 없음')
 
         else:
             self.save_checkpoint(val_loss, model)
@@ -85,9 +102,9 @@ class EarlyStopping:
         """최고 성능 모델 저장"""
         if self.verbose:
             if self.best_loss is not None:
-                print(f'✅ Val Loss 개선: {self.best_loss:.4f} → {val_loss:.4f}')
+                print(f'[OK] Val Loss 개선: {self.best_loss:.4f} -> {val_loss:.4f}')
             else:
-                print(f'✅ 최초 모델 저장 (Val Loss: {val_loss:.4f})')
+                print(f'[OK] 최초 모델 저장 (Val Loss: {val_loss:.4f})')
 
         self.best_loss = val_loss
         # 모델 state dict 저장 (메모리에)
@@ -103,7 +120,7 @@ class EarlyStopping:
                  for key, value in self.best_model_state.items()}
             )
             if self.verbose:
-                print(f'✅ 최고 성능 모델 로드 완료 (Val Loss: {self.best_loss:.4f})')
+                print(f'[OK] 최고 성능 모델 로드 완료 (Val Loss: {self.best_loss:.4f})')
         return model
 
 
@@ -303,6 +320,28 @@ def get_predictions(model, data_loader, device):
 
 
 def main(args):
+    # wandb 초기화 (나중에 토크나이저 정보 추가)
+    if args.use_wandb:
+        wandb.init(
+            project=args.wandb_project,
+            name=args.wandb_run_name,
+            config={
+                "model_name": args.model_name,
+                "max_length": args.max_length,
+                "batch_size": args.batch_size,
+                "learning_rate": args.learning_rate,
+                "epochs": args.epochs,
+                "dropout": args.dropout,
+                "weight_decay": args.weight_decay,
+                "max_grad_norm": args.max_grad_norm,
+                "early_stop_patience": args.early_stop_patience,
+                "use_focal_loss": args.use_focal_loss,
+                "focal_gamma": args.focal_gamma,
+                "seed": SEED,
+            }
+        )
+        print(f"\n[wandb] 초기화 완료: {wandb.run.url}")
+
     # 디바이스 설정
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"\n{'='*60}")
@@ -333,28 +372,42 @@ def main(args):
 
     # 토크나이저 로드
     print(f"\n토크나이저 로딩 중... ({args.model_name})")
+    tokenizer_name_used = args.model_name  # 실제 사용된 토크나이저 추적
     try:
         tokenizer = AutoTokenizer.from_pretrained(args.model_name, trust_remote_code=True)
     except:
         print("대안 토크나이저 사용: monologg/kobert")
         tokenizer = AutoTokenizer.from_pretrained('monologg/kobert')
+        tokenizer_name_used = 'monologg/kobert'  # 폴백 시 업데이트
     print(f"Vocab 크기: {len(tokenizer)}")
+    print(f"실제 사용 토크나이저: {tokenizer_name_used}")
+
+    # wandb에 토크나이저 정보 추가
+    if args.use_wandb:
+        wandb.config.update({
+            "tokenizer_name": tokenizer_name_used,
+            "tokenizer_vocab_size": len(tokenizer),
+        })
+
+    # 텍스트 컬럼 자동 감지 (text 또는 content)
+    text_col = 'text' if 'text' in train_df.columns else 'content'
+    print(f"텍스트 컬럼: {text_col}")
 
     # Dataset 생성
     train_dataset = StanceDataset(
-        train_df['text'].values,
+        train_df[text_col].values,
         train_df['label'].values,
         tokenizer,
         args.max_length
     )
     val_dataset = StanceDataset(
-        val_df['text'].values,
+        val_df[text_col].values,
         val_df['label'].values,
         tokenizer,
         args.max_length
     )
     test_dataset = StanceDataset(
-        test_df['text'].values,
+        test_df[text_col].values,
         test_df['label'].values,
         tokenizer,
         args.max_length
@@ -402,7 +455,6 @@ def main(args):
         mode='min',        # validation loss를 최소화
         factor=0.5,        # LR을 절반으로
         patience=2,        # 2 epoch 동안 개선 없으면 LR 감소
-        verbose=True,
         min_lr=1e-7        # 최소 learning rate
     )
 
@@ -445,24 +497,23 @@ def main(args):
 
         # 현재 Learning Rate 출력
         current_lr = optimizer.param_groups[0]['lr']
-        print(f"📊 Current Learning Rate: {current_lr:.2e}")
+        print(f"[LR] Current Learning Rate: {current_lr:.2e}")
 
         # 학습
         train_loss, train_acc = train_epoch(
             model, train_loader, criterion, optimizer, device, epoch + 1,
             max_grad_norm=args.max_grad_norm
         )
-        print(f"\n📊 Train Loss: {train_loss:.4f}, Train Acc: {train_acc*100:.2f}%")
+        print(f"\n[Train] Loss: {train_loss:.4f}, Acc: {train_acc*100:.2f}%")
 
         # 검증
         val_loss, val_acc = eval_model(model, val_loader, criterion, device, 'Validating')
 
         # 검증 F1 계산
         val_preds, val_true = get_predictions(model, val_loader, device)
-        from sklearn.metrics import f1_score
         val_f1_macro = f1_score(val_true, val_preds, average='macro')
 
-        print(f"📊 Val Loss: {val_loss:.4f}, Val Acc: {val_acc*100:.2f}%, Val F1 (macro): {val_f1_macro:.4f}")
+        print(f"[Val] Loss: {val_loss:.4f}, Acc: {val_acc*100:.2f}%, F1 (macro): {val_f1_macro:.4f}")
 
         # 학습률 스케줄러 업데이트 (Val Loss 기준으로 변경)
         scheduler.step(val_loss)
@@ -474,18 +525,45 @@ def main(args):
         history['val_acc'].append(val_acc)
         history['learning_rates'].append(current_lr)
 
+        # 클래스별 F1 계산
+        val_f1_per_class = f1_score(val_true, val_preds, average=None)
+        val_precision_per_class = precision_score(val_true, val_preds, average=None, zero_division=0)
+        val_recall_per_class = recall_score(val_true, val_preds, average=None, zero_division=0)
+
+        # wandb 로깅
+        if args.use_wandb:
+            wandb.log({
+                "epoch": epoch + 1,
+                "train_loss": train_loss,
+                "train_acc": train_acc,
+                "val_loss": val_loss,
+                "val_acc": val_acc,
+                "val_f1_macro": val_f1_macro,
+                "learning_rate": current_lr,
+                # 클래스별 상세 지표
+                "val_f1_support": val_f1_per_class[0],
+                "val_f1_neutral": val_f1_per_class[1],
+                "val_f1_oppose": val_f1_per_class[2],
+                "val_precision_support": val_precision_per_class[0],
+                "val_precision_neutral": val_precision_per_class[1],
+                "val_precision_oppose": val_precision_per_class[2],
+                "val_recall_support": val_recall_per_class[0],
+                "val_recall_neutral": val_recall_per_class[1],
+                "val_recall_oppose": val_recall_per_class[2],
+            })
+
         # 최고 F1 성능 추적
         if val_f1_macro > best_val_f1:
             best_val_f1 = val_f1_macro
             best_epoch = epoch + 1
-            print(f"✨ 새로운 최고 검증 F1: {best_val_f1:.4f}")
+            print(f"[BEST] 새로운 최고 검증 F1: {best_val_f1:.4f}")
 
         # Early Stopping 체크 (Val Loss 기준)
         early_stopping(val_loss, model)
 
         if early_stopping.early_stop:
             print(f"\n{'='*60}")
-            print(f"🛑 Early Stopping at Epoch {epoch + 1}")
+            print(f"[STOP] Early Stopping at Epoch {epoch + 1}")
             print(f"{'='*60}")
             break
 
@@ -494,7 +572,7 @@ def main(args):
     print("최고 성능 모델 로드")
     print(f"{'='*60}")
     model = early_stopping.load_best_model(model)
-    print(f"✅ 최고 검증 F1: {best_val_f1:.4f} (Epoch {best_epoch})")
+    print(f"[OK] 최고 검증 F1: {best_val_f1:.4f} (Epoch {best_epoch})")
 
     print(f"\n{'='*60}")
     print("학습 완료!")
@@ -532,6 +610,39 @@ def main(args):
     print(f"       Neutral   {cm[1][0]:3d}      {cm[1][1]:3d}      {cm[1][2]:3d}")
     print(f"       Oppose    {cm[2][0]:3d}      {cm[2][1]:3d}      {cm[2][2]:3d}")
 
+    # 오분류 샘플 분석
+    print(f"\n{'='*60}")
+    print("오분류 샘플 분석")
+    print(f"{'='*60}")
+
+    label_names = ['옹호', '중립', '비판']
+    wrong_mask = predictions != true_labels
+    wrong_indices = np.where(wrong_mask)[0]
+
+    print(f"전체 테스트 샘플: {len(true_labels)}개")
+    print(f"오분류 샘플: {len(wrong_indices)}개 ({len(wrong_indices)/len(true_labels)*100:.1f}%)")
+
+    # 오분류 패턴 분석
+    print("\n오분류 패턴 (실제 → 예측):")
+    misclass_patterns = {}
+    for idx in wrong_indices:
+        actual = label_names[true_labels[idx]]
+        predicted = label_names[predictions[idx]]
+        pattern = f"{actual} → {predicted}"
+        misclass_patterns[pattern] = misclass_patterns.get(pattern, 0) + 1
+
+    for pattern, count in sorted(misclass_patterns.items(), key=lambda x: -x[1]):
+        print(f"  {pattern}: {count}개")
+
+    # 오분류 샘플 DataFrame 생성
+    misclassified_df = pd.DataFrame({
+        'text': test_df[text_col].values[wrong_indices],
+        'actual_label': [label_names[true_labels[idx]] for idx in wrong_indices],
+        'predicted_label': [label_names[predictions[idx]] for idx in wrong_indices],
+        'actual_id': true_labels[wrong_indices],
+        'predicted_id': predictions[wrong_indices]
+    })
+
     # 모델 저장
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -542,11 +653,17 @@ def main(args):
     torch.save(model.state_dict(), model_path)
     print(f"\n모델 저장 완료: {model_path}")
 
+    # 테스트 F1 계산 (메타데이터용)
+    test_f1_macro_val = f1_score(true_labels, predictions, average='macro')
+    test_f1_weighted_val = f1_score(true_labels, predictions, average='weighted')
+
     # 메타데이터 저장
     metadata = {
         'timestamp': timestamp,
         'test_accuracy': float(test_acc),
         'test_loss': float(test_loss),
+        'test_f1_macro': float(test_f1_macro_val),
+        'test_f1_weighted': float(test_f1_weighted_val),
         'best_val_f1_macro': float(best_val_f1),
         'hyperparameters': {
             'max_length': args.max_length,
@@ -554,15 +671,25 @@ def main(args):
             'learning_rate': args.learning_rate,
             'epochs': args.epochs,
             'dropout': args.dropout,
+            'weight_decay': args.weight_decay,
+            'max_grad_norm': args.max_grad_norm,
+            'early_stop_patience': args.early_stop_patience,
             'use_focal_loss': args.use_focal_loss,
-            'focal_gamma': args.focal_gamma if args.use_focal_loss else None
+            'focal_gamma': args.focal_gamma if args.use_focal_loss else None,
+            'seed': SEED
         },
         'data_info': {
             'train_samples': len(train_df),
             'val_samples': len(val_df),
             'test_samples': len(test_df)
         },
-        'model_name': args.model_name,
+        'model_info': {
+            'model_name': args.model_name,
+            'tokenizer_name': tokenizer_name_used,
+            'tokenizer_vocab_size': len(tokenizer),
+            'total_params': total_params,
+            'trainable_params': trainable_params
+        },
         'class_weights': class_weights.cpu().tolist(),
         'confusion_matrix': cm.tolist(),
         'classification_report': classification_report(
@@ -571,7 +698,12 @@ def main(args):
             digits=4,
             zero_division=0,
             output_dict=True
-        )
+        ),
+        'misclassification_analysis': {
+            'total_misclassified': len(wrong_indices),
+            'misclassification_rate': float(len(wrong_indices) / len(true_labels)),
+            'patterns': misclass_patterns
+        }
     }
 
     metadata_filename = f'metadata_improved_{timestamp}.json'
@@ -582,6 +714,12 @@ def main(args):
 
     print(f"메타데이터 저장 완료: {metadata_path}")
 
+    # 오분류 샘플 CSV 저장
+    misclassified_filename = f'misclassified_{timestamp}.csv'
+    misclassified_path = os.path.join(args.output_dir, misclassified_filename)
+    misclassified_df.to_csv(misclassified_path, index=False, encoding='utf-8-sig')
+    print(f"오분류 샘플 저장 완료: {misclassified_path} ({len(misclassified_df)}개)")
+
     # 학습 히스토리 저장
     history_filename = f'history_improved_{timestamp}.json'
     history_path = os.path.join(args.output_dir, history_filename)
@@ -590,6 +728,180 @@ def main(args):
         json.dump(history, f, ensure_ascii=False, indent=2)
 
     print(f"학습 히스토리 저장 완료: {history_path}")
+
+    # 토크나이저 저장 (재현성을 위해)
+    tokenizer_path = os.path.join(args.output_dir, f'tokenizer_{timestamp}')
+    tokenizer.save_pretrained(tokenizer_path)
+    print(f"토크나이저 저장 완료: {tokenizer_path}")
+
+    # wandb 최종 결과 로깅 및 종료
+    if args.use_wandb:
+        # 테스트 클래스별 F1 계산
+        test_f1_macro = f1_score(true_labels, predictions, average='macro')
+        test_f1_weighted = f1_score(true_labels, predictions, average='weighted')
+        test_f1_per_class = f1_score(true_labels, predictions, average=None)
+        test_precision_per_class = precision_score(true_labels, predictions, average=None, zero_division=0)
+        test_recall_per_class = recall_score(true_labels, predictions, average=None, zero_division=0)
+
+        # 최종 테스트 결과 로깅
+        wandb.log({
+            "test_loss": test_loss,
+            "test_acc": test_acc,
+            "test_f1_macro": test_f1_macro,
+            "test_f1_weighted": test_f1_weighted,
+            "best_val_f1_macro": best_val_f1,
+            # 테스트 클래스별 지표
+            "test_f1_support": test_f1_per_class[0],
+            "test_f1_neutral": test_f1_per_class[1],
+            "test_f1_oppose": test_f1_per_class[2],
+            "test_precision_support": test_precision_per_class[0],
+            "test_precision_neutral": test_precision_per_class[1],
+            "test_precision_oppose": test_precision_per_class[2],
+            "test_recall_support": test_recall_per_class[0],
+            "test_recall_neutral": test_recall_per_class[1],
+            "test_recall_oppose": test_recall_per_class[2],
+        })
+
+        # Confusion Matrix 히트맵 (seaborn으로 개선)
+        fig, ax = plt.subplots(figsize=(10, 8))
+        sns.heatmap(
+            cm,
+            annot=True,
+            fmt='d',
+            cmap='Blues',
+            xticklabels=['Support', 'Neutral', 'Oppose'],
+            yticklabels=['Support', 'Neutral', 'Oppose'],
+            ax=ax,
+            annot_kws={"size": 16}
+        )
+        ax.set_xlabel('Predicted', fontsize=12)
+        ax.set_ylabel('Actual', fontsize=12)
+        ax.set_title(f'Confusion Matrix (Test Acc: {test_acc*100:.2f}%, F1: {test_f1_macro:.4f})', fontsize=14)
+        plt.tight_layout()
+        wandb.log({"confusion_matrix": wandb.Image(fig)})
+        plt.close()
+
+        # 정규화된 Confusion Matrix (비율)
+        cm_normalized = cm.astype('float') / cm.sum(axis=1)[:, np.newaxis]
+        fig, ax = plt.subplots(figsize=(10, 8))
+        sns.heatmap(
+            cm_normalized,
+            annot=True,
+            fmt='.2%',
+            cmap='Blues',
+            xticklabels=['Support', 'Neutral', 'Oppose'],
+            yticklabels=['Support', 'Neutral', 'Oppose'],
+            ax=ax,
+            annot_kws={"size": 14}
+        )
+        ax.set_xlabel('Predicted', fontsize=12)
+        ax.set_ylabel('Actual', fontsize=12)
+        ax.set_title('Normalized Confusion Matrix (Recall per class)', fontsize=14)
+        plt.tight_layout()
+        wandb.log({"confusion_matrix_normalized": wandb.Image(fig)})
+        plt.close()
+
+        # 클래스별 성능 바 차트
+        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+        classes = ['Support', 'Neutral', 'Oppose']
+        metrics = {
+            'Precision': test_precision_per_class,
+            'Recall': test_recall_per_class,
+            'F1-Score': test_f1_per_class
+        }
+        for ax, (metric_name, values) in zip(axes, metrics.items()):
+            bars = ax.bar(classes, values, color=['#2ecc71', '#3498db', '#e74c3c'])
+            ax.set_ylim(0, 1)
+            ax.set_ylabel(metric_name)
+            ax.set_title(f'{metric_name} per Class')
+            for bar, val in zip(bars, values):
+                ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.02,
+                       f'{val:.3f}', ha='center', va='bottom', fontsize=10)
+        plt.tight_layout()
+        wandb.log({"per_class_metrics": wandb.Image(fig)})
+        plt.close()
+
+        # wandb Table로 분류 보고서 저장
+        report_dict = classification_report(
+            true_labels, predictions,
+            target_names=target_names,
+            digits=4,
+            zero_division=0,
+            output_dict=True
+        )
+        table_data = []
+        for class_name in target_names:
+            metrics = report_dict[class_name]
+            table_data.append([
+                class_name,
+                metrics['precision'],
+                metrics['recall'],
+                metrics['f1-score'],
+                int(metrics['support'])
+            ])
+        table_data.append([
+            'Macro Avg',
+            report_dict['macro avg']['precision'],
+            report_dict['macro avg']['recall'],
+            report_dict['macro avg']['f1-score'],
+            int(report_dict['macro avg']['support'])
+        ])
+
+        report_table = wandb.Table(
+            columns=["Class", "Precision", "Recall", "F1-Score", "Support"],
+            data=table_data
+        )
+        wandb.log({"classification_report": report_table})
+
+        # 오분류 패턴 바 차트
+        if misclass_patterns:
+            fig, ax = plt.subplots(figsize=(10, 6))
+            patterns = list(misclass_patterns.keys())
+            counts = list(misclass_patterns.values())
+            bars = ax.barh(patterns, counts, color='#e74c3c')
+            ax.set_xlabel('Count')
+            ax.set_title('Misclassification Patterns (Actual -> Predicted)')
+            for bar, count in zip(bars, counts):
+                ax.text(bar.get_width() + 0.5, bar.get_y() + bar.get_height()/2,
+                       str(count), va='center', fontsize=10)
+            plt.tight_layout()
+            wandb.log({"misclassification_patterns": wandb.Image(fig)})
+            plt.close()
+
+        # 오분류 샘플 테이블 (처음 50개만)
+        misclass_table_data = []
+        for idx, row in misclassified_df.head(50).iterrows():
+            text_preview = row['text'][:100] + "..." if len(row['text']) > 100 else row['text']
+            misclass_table_data.append([
+                text_preview,
+                row['actual_label'],
+                row['predicted_label']
+            ])
+
+        misclass_table = wandb.Table(
+            columns=["Text (Preview)", "Actual", "Predicted"],
+            data=misclass_table_data
+        )
+        wandb.log({
+            "misclassified_samples": misclass_table,
+            "misclassified_count": len(misclassified_df),
+            "misclassified_rate": len(misclassified_df) / len(true_labels)
+        })
+
+        # 모델 아티팩트 저장
+        artifact = wandb.Artifact(
+            name=f"kobert-stance-{timestamp}",
+            type="model",
+            description=f"KoBERT stance classifier (F1: {test_f1_macro:.4f})"
+        )
+        artifact.add_file(model_path)
+        artifact.add_file(metadata_path)
+        artifact.add_file(misclassified_path)  # 오분류 샘플 CSV
+        artifact.add_dir(tokenizer_path, name="tokenizer")  # 토크나이저도 포함
+        wandb.log_artifact(artifact)
+
+        wandb.finish()
+        print("\n[wandb] 실험 종료")
 
     print(f"\n{'='*60}")
     print("학습 완료!")
@@ -636,6 +948,14 @@ if __name__ == '__main__':
                         help='Focal Loss 사용 (기본값: Weighted CE)')
     parser.add_argument('--focal_gamma', type=float, default=2.0,
                         help='Focal Loss gamma 값')
+
+    # wandb 관련
+    parser.add_argument('--use_wandb', action='store_true',
+                        help='Weights & Biases 사용 여부')
+    parser.add_argument('--wandb_project', type=str, default='kobert-stance',
+                        help='wandb 프로젝트 이름')
+    parser.add_argument('--wandb_run_name', type=str, default=None,
+                        help='wandb 실험 이름 (미지정 시 자동 생성)')
 
     args = parser.parse_args()
 
